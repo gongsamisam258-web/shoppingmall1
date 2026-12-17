@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { createClient, isAuthError, type Session } from '@supabase/supabase-js'
 import { projectId, publicAnonKey } from '../utils/supabase/info'
 import { shopName } from './brand'
@@ -143,7 +143,7 @@ function PointHistory({memberId,revision}:{memberId:string;revision:number}) {
   const [history,setHistory]=useState<Change[]|null>(null)
   const [failed,setFailed]=useState(false)
   const [page,setPage]=useState(0)
-  const size=10
+  const size=8
   useEffect(()=>{
     let active=true
     setHistory(null)
@@ -162,6 +162,8 @@ function PointHistory({memberId,revision}:{memberId:string;revision:number}) {
   </section>
 }
 
+const memberPageSize=8
+
 export function AdminPage({session,admin,pointsOnly=false}:{session:Session|null|undefined;admin:boolean;pointsOnly?:boolean}) {
   const [members,setMembers]=useState<Profile[]>([])
   const [page,setPage]=useState(0)
@@ -173,6 +175,11 @@ export function AdminPage({session,admin,pointsOnly=false}:{session:Session|null
   const [roles,setRoles]=useState<Record<string,'owner'|'admin'>|null>(null)
   const [accessFeedback,setAccessFeedback]=useState({text:'',error:false})
   const [search,setSearch]=useState('')
+  const [draftSearch,setDraftSearch]=useState('')
+  const [grade,setGrade]=useState('')
+  const [listError,setListError]=useState(false)
+  const editorTitle=useRef<HTMLHeadingElement>(null)
+  const listTitle=useRef<HTMLHeadingElement>(null)
   const [historyRevision,setHistoryRevision]=useState(0)
   useEffect(()=>{
     if(!admin||!session)return
@@ -180,23 +187,28 @@ export function AdminPage({session,admin,pointsOnly=false}:{session:Session|null
     setLoading(true)
     setMembers([])
     setRoles(null)
+    setListError(false)
     let query=supabase.from('member_profiles').select('*')
     if(search)query=query.ilike('display_name',`%${search.replace(/[\\%_]/g,'\\$&')}%`)
-    query.order('created_at',{ascending:false}).order('id').range(page*20,page*20+20).returns<Profile[]>().then(async ({data,error})=>{
+    if(grade)query=query.eq('grade',grade)
+    query.order('created_at',{ascending:false}).order('id').range(page*memberPageSize,(page+1)*memberPageSize).returns<Profile[]>().then(async ({data,error})=>{
       if(!active)return
       setLoading(false)
-      if(error){setFeedback('회원 목록을 불러오지 못했습니다.');return}
-      const visible=(data??[]).slice(0,20)
+      if(error){setListError(true);setHasNext(false);return}
+      const visible=(data??[]).slice(0,memberPageSize)
       setMembers(visible)
-      setHasNext((data?.length??0)>20)
-      if(pointsOnly)return
+      setHasNext((data?.length??0)>memberPageSize)
+      if(pointsOnly||!visible.length)return
       const access=await supabase.rpc('mall_admin_access',{p_members:visible.map(member=>member.id)})
       if(!active)return
       if(access.error){setAccessFeedback({text:'관리자 권한 정보를 불러오지 못했습니다. 권한 관리 SQL이 적용됐는지 확인해 주세요.',error:true});return}
       setRoles(access.data)
     })
     return ()=>{active=false}
-  },[admin,session,page,search,pointsOnly])
+  },[admin,session,page,search,grade,pointsOnly])
+  function resetSelection(){
+    setSelected(null);setFeedback('');setAccessFeedback({text:'',error:false})
+  }
   async function changeAccess(member:Profile) {
     if(!roles||busy||roles[member.id]==='owner')return
     const grant=roles[member.id]!=='admin'
@@ -231,7 +243,7 @@ export function AdminPage({session,admin,pointsOnly=false}:{session:Session|null
       const request=pointsOnly?supabase.rpc('adjust_mall_member_points',change):supabase.rpc('change_mall_member',{...change,p_grade:String(form.get('grade'))})
       const {data,error}=await request.single<Profile>()
       if(error||!data)throw error
-      setMembers(old=>old.map(member=>member.id===data.id?data:member))
+      setMembers(old=>old.flatMap(member=>member.id!==data.id?[member]:!grade||data.grade===grade?[data]:[]))
       setSelected(pointsOnly?data:null)
       setHistoryRevision(n=>n+1)
       setFeedback(pointsOnly?'포인트 변경을 저장했습니다.':'회원 정보를 저장했습니다.')
@@ -243,14 +255,19 @@ export function AdminPage({session,admin,pointsOnly=false}:{session:Session|null
       <AdminNav current={pointsOnly?'points':'members'}/>
       <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_310px]">
         <div className="border border-slate-200 bg-white p-4">
-          <h2 className="mb-3 font-semibold">회원 목록</h2>
-          <form className="mb-4 flex flex-wrap items-end gap-2" onSubmit={event=>{event.preventDefault();const term=String(new FormData(event.currentTarget).get('search')??'').trim();setSelected(null);setPage(0);setSearch(term);setFeedback('')}}>
-            <label className="min-w-0 flex-1 text-sm font-semibold">회원 검색<input type="search" name="search" placeholder="표시 이름" maxLength={40} className={input}/></label><button className={action} disabled={busy}>검색</button>
+          <h2 ref={listTitle} tabIndex={-1} className="mb-3 scroll-m-5 text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-4">회원 목록</h2>
+          <form className="mb-4 flex flex-wrap items-end gap-2 border border-slate-200 bg-mist p-3" onSubmit={event=>{event.preventDefault();resetSelection();setPage(0);setSearch(draftSearch.trim())}}>
+            <label className="min-w-0 flex-1 basis-40 text-sm font-semibold">회원 검색<input type="search" value={draftSearch} onChange={event=>setDraftSearch(event.target.value)} placeholder="표시 이름" maxLength={40} className={input}/></label><button className={action} disabled={busy}>검색</button>
+            <label className="basis-full text-sm font-semibold">회원 등급<select className={`${input} sm:max-w-xs`} value={grade} disabled={busy} onChange={event=>{resetSelection();setPage(0);setGrade(event.target.value)}}><option value="">전체 등급</option>{Object.entries(gradeNames).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
+            {(search||draftSearch||grade)&&<button type="button" className={action} disabled={busy} onClick={()=>{resetSelection();setPage(0);setSearch('');setDraftSearch('');setGrade('')}}>필터 초기화</button>}
           </form>
-          {loading?<p role="status" className="py-4 text-sm">회원 목록을 불러오는 중…</p>:!members.length?<p className="py-4 text-sm">표시할 회원이 없습니다.</p>:<ul className="divide-y divide-slate-200">{members.map(member=><li key={member.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"><div className="min-w-0 break-words"><strong>{member.display_name}</strong>{roles?.[member.id]&&<span className="ml-2 font-semibold text-gold">{roles[member.id]==='owner'?'최초 관리자':'관리자'}</span>}<p className="mt-1 text-slate-600">{date(member.created_at)} 가입 · {gradeNames[member.grade]} · {fmt(member.points)}점</p></div><button aria-pressed={selected?.id===member.id} disabled={busy} className={action} onClick={()=>{setSelected(member);setFeedback('');if(roles)setAccessFeedback({text:'',error:false})}}>편집<span className="sr-only">: {member.display_name}</span></button></li>)}</ul>}
-          {(page>0||hasNext)&&<div className="mt-3 flex flex-wrap items-center gap-2"><button className={action} disabled={!page||loading||busy} onClick={()=>{setSelected(null);setPage(page-1)}}>이전</button><span className="text-sm">{page+1} 페이지</span><button disabled={!hasNext||loading||busy} className={action} onClick={()=>{setSelected(null);setPage(page+1)}}>다음</button></div>}
+          {loading?<p role="status" className="py-4 text-sm">회원 목록을 불러오는 중…</p>:listError?<p role="alert" className="py-4 text-sm text-red-800">회원 목록을 불러오지 못했습니다. 새로고침해 주세요.</p>:!members.length?<p className="py-4 text-sm">조건에 맞는 회원이 없습니다.</p>:<>
+            <p role="status" className="mb-2 text-sm text-slate-700">{page*memberPageSize+1}–{page*memberPageSize+members.length}번째 결과</p>
+            <ul className="divide-y divide-slate-200 border-y border-slate-200">{members.map(member=><li key={member.id} className={`grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-2 py-2 text-sm ${selected?.id===member.id?'bg-mist':''}`}><div className="min-w-0 [overflow-wrap:anywhere]"><strong>{member.display_name}</strong>{roles?.[member.id]&&<span className="ml-2 font-semibold text-gold">{roles[member.id]==='owner'?'최초 관리자':'관리자'}</span>}<p className="mt-1 text-slate-700">{gradeNames[member.grade]} · {fmt(member.points)}점 · {date(member.created_at)} 가입</p></div><button aria-pressed={selected?.id===member.id} aria-controls="member-editor" disabled={busy} className={selected?.id===member.id?primary:action} onClick={()=>{setSelected(member);setFeedback('');if(roles)setAccessFeedback({text:'',error:false});requestAnimationFrame(()=>editorTitle.current?.focus())}}>{pointsOnly?'포인트 관리':'편집'}<span className="sr-only">: {member.display_name}</span></button></li>)}</ul>
+          </>}
+          {(page>0||hasNext)&&<nav aria-label="회원 목록 페이지" className="mt-3 flex flex-wrap items-center justify-between gap-2"><button className={action} disabled={!page||loading||busy} onClick={()=>{resetSelection();setPage(page-1)}}>이전</button><span className="text-sm">{page+1} 페이지</span><button disabled={!hasNext||loading||busy} className={action} onClick={()=>{resetSelection();setPage(page+1)}}>다음</button></nav>}
         </div>
-        <div className="border border-slate-200 bg-mist p-4"><h2 className="font-semibold">{pointsOnly?'포인트 지급·차감':'회원 상세'}</h2>{selected?<form key={`${selected.id}:${historyRevision}`} onSubmit={save} className="mt-3 grid gap-3">
+        <div id="member-editor" className="min-w-0 border border-slate-200 bg-mist p-4 [overflow-wrap:anywhere]"><h2 ref={editorTitle} tabIndex={-1} className="scroll-m-5 text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-4">{pointsOnly?'포인트 지급·차감':'회원 상세'}</h2>{selected&&<button className={`${action} mt-3 bg-white lg:hidden`} onClick={()=>listTitle.current?.focus()}>목록으로 돌아가기</button>}{selected?<form key={`${selected.id}:${historyRevision}`} onSubmit={save} className="mt-3 grid gap-3">
           <p className="text-sm"><strong>{selected.display_name}</strong> · {fmt(selected.points)}점</p>
           {!pointsOnly&&<label className="text-sm font-semibold">회원 등급<select name="grade" defaultValue={selected.grade} className={input}>{Object.entries(gradeNames).map(([value,label])=><option value={value} key={value}>{label}</option>)}</select></label>}
           <label className="text-sm font-semibold">적립금 변경 (음수로 차감)<input className={input} name="points" type="number" defaultValue={0} min={-Math.min(selected.points,1000000)} max={1000000} step={1} required/></label>

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { AdminNav, adminAction, adminInput, adminPanel, adminPrimary, adminSections, adminWrap } from './admin-nav'
 import { shopName } from './brand'
@@ -13,6 +13,13 @@ const money = (n:number)=>`${n.toLocaleString('ko-KR')}원`
 const text = (form:FormData,key:string)=>String(form.get(key)??'').trim()
 const number = (form:FormData,key:string)=>Number(text(form,key))
 const stockOf = (p:AdminProduct)=>p.product_options.length?p.product_options.reduce((total,o)=>total+o.stock,0):p.stock
+const stockStates = {
+  available:{label:'재고 있음',tone:'bg-emerald-100 text-emerald-900'},
+  partial:{label:'일부 옵션 품절',tone:'bg-amber-100 text-amber-950'},
+  out:{label:'품절',tone:'bg-red-100 text-red-900'},
+}
+type StockState = keyof typeof stockStates
+const stockStateOf = (p:AdminProduct):StockState=>stockOf(p)===0?'out':p.product_options.some(o=>o.stock===0)?'partial':'available'
 const categoryName = (c:AdminCategory, all:AdminCategory[])=>`${c.parent_id?`${all.find(row=>row.id===c.parent_id)?.name??c.parent_id} / `:''}${c.name}${c.published?'':' (비공개)'}`
 const errorCopy = '저장하지 못했습니다. 권한, 중복 코드, 입력값과 운영 관리 SQL 적용 여부를 확인해 주세요.'
 const productColumns = 'id,category_id,name,summary,regular_price,price,points,stock,status,image,brand,published,product_options(id,name,price,stock)'
@@ -48,7 +55,7 @@ async function getProducts(id?:string) {
 
 function ProductForm({product,categories,mode,onSaved}:{product?:AdminProduct;categories:AdminCategory[];mode:ProductMode;onSaved:(id:string)=>Promise<void>}) {
   const creating=!product
-  return <SaveForm label={creating?'상품 등록':'상품 변경 저장'} onSave={async form=>{
+  return <SaveForm label={creating?'상품 등록':mode==='inventory'?'재고 저장':'상품 변경 저장'} onSave={async form=>{
     const id=product?.id??text(form,'id')
     const fields:Record<string,unknown>={}
     if(mode==='products'){
@@ -115,17 +122,22 @@ function OptionForm({product,option,mode,onSaved}:{product:AdminProduct;option?:
 }
 
 function Products({mode,onCatalogChange}:{mode:ProductMode;onCatalogChange:()=>void}) {
+  const inventory=mode==='inventory'
   const [rows,setRows]=useState<AdminProduct[]>([])
   const [categories,setCategories]=useState<AdminCategory[]>([])
   const [selected,setSelected]=useState('')
   const [adding,setAdding]=useState(false)
   const [addingOption,setAddingOption]=useState(false)
   const [query,setQuery]=useState('')
-  const [soldOut,setSoldOut]=useState(false)
+  const [stockState,setStockState]=useState<StockState|''>('')
+  const [categoryId,setCategoryId]=useState('')
+  const [visibility,setVisibility]=useState('')
   const [page,setPage]=useState(0)
   const [loading,setLoading]=useState(true)
   const [error,setError]=useState(false)
   const [revision,setRevision]=useState(0)
+  const editorTitle=useRef<HTMLHeadingElement>(null)
+  const listTitle=useRef<HTMLHeadingElement>(null)
   useEffect(()=>{
     let active=true
     void Promise.all([getProducts(),supabase.from('categories').select('*').order('position').order('id').returns<AdminCategory[]>()]).then(([products,groups])=>{
@@ -136,8 +148,14 @@ function Products({mode,onCatalogChange}:{mode:ProductMode;onCatalogChange:()=>v
     return ()=>{active=false}
   },[revision])
   const term=query.trim().toLowerCase()
-  const filtered=rows.filter(row=>(!soldOut||stockOf(row)===0)&&`${row.id} ${row.name} ${row.product_options.map(o=>o.name).join(' ')}`.toLowerCase().includes(term))
-  const currentPage=Math.min(page,Math.max(0,Math.ceil(filtered.length/15)-1))
+  const categoryLabels=new Map(categories.map(c=>[c.id,categoryName(c,categories)]))
+  const categoryPath=(id:string)=>categoryLabels.get(id)??(id?`카테고리 코드 ${id}`:'분류 없음')
+  const matchingCategories=new Set(categories.filter(c=>c.id===categoryId||c.parent_id===categoryId).map(c=>c.id))
+  const filtered=rows.filter(row=>(!categoryId||matchingCategories.has(row.category_id))&&(!stockState||stockStateOf(row)===stockState)&&(!visibility||row.published===(visibility==='public'))&&`${row.id} ${row.name} ${categoryPath(row.category_id)} ${row.product_options.map(o=>o.name).join(' ')}`.toLowerCase().includes(term))
+  const pageSize=8
+  const pageCount=Math.max(1,Math.ceil(filtered.length/pageSize))
+  const currentPage=Math.min(page,pageCount-1)
+  const start=currentPage*pageSize
   const product=rows.find(row=>row.id===selected)
   async function saved(id:string) {
     onCatalogChange()
@@ -147,30 +165,46 @@ function Products({mode,onCatalogChange}:{mode:ProductMode;onCatalogChange:()=>v
     setRows(old=>[...old.filter(row=>row.id!==id),updated].sort((a,b)=>a.name.localeCompare(b.name,'ko')||a.id.localeCompare(b.id)))
     setSelected(id);setAdding(false);setAddingOption(false)
   }
-  return <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+  const editLabel=inventory?'재고 수정':mode==='prices'?'가격 수정':'상품 편집'
+  const focusEditor=()=>requestAnimationFrame(()=>editorTitle.current?.focus())
+  return <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
     <section className={adminPanel}>
-      <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">상품 목록</h2>{mode==='products'&&<button className={adminPrimary} disabled={loading||error} onClick={()=>{setAdding(true);setSelected('');setAddingOption(false)}}>상품 등록</button>}</div>
-      <div className="my-3 grid gap-2">
-        <Field label="상품 검색"><input className={adminInput} type="search" value={query} placeholder="상품명, 상품 코드, 옵션명" onChange={e=>{setQuery(e.target.value);setPage(0)}}/></Field>
-        {mode==='inventory'&&<label className="flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-navy focus-visible:outline-2" checked={soldOut} onChange={e=>{setSoldOut(e.target.checked);setPage(0)}}/>품절 상품만 보기</label>}
+      <div className="flex flex-wrap items-center justify-between gap-2"><h2 ref={listTitle} tabIndex={-1} className="scroll-m-5 text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-4">{inventory?'재고 목록':mode==='prices'?'상품 가격 목록':'상품 목록'}</h2>{mode==='products'&&<button className={adminPrimary} disabled={loading||error} onClick={()=>{setAdding(true);setSelected('');setAddingOption(false);focusEditor()}}>상품 등록</button>}</div>
+      {inventory&&<p className="mt-1 text-sm text-slate-700">상품과 옵션의 재고를 확인하고 수량을 수정하세요.</p>}
+      <div className="my-3 grid gap-3 border border-slate-200 bg-mist p-3 sm:grid-cols-2">
+        <div className="sm:col-span-2"><Field label="상품 검색"><input className={adminInput} type="search" value={query} placeholder="상품명, 코드, 카테고리, 옵션명" onChange={e=>{setQuery(e.target.value);setPage(0)}}/></Field></div>
+          <Field label="카테고리"><select className={adminInput} value={categoryId} onChange={e=>{setCategoryId(e.target.value);setPage(0)}}><option value="">전체 카테고리</option>{categories.map(c=><option key={c.id} value={c.id}>{c.parent_id?categoryName(c,categories):`${c.name} 및 하위`}</option>)}</select></Field>
+          {inventory?<Field label="재고 상태"><select className={adminInput} value={stockState} onChange={e=>{setStockState(e.target.value as StockState|'');setPage(0)}}><option value="">전체 상태</option>{Object.entries(stockStates).map(([value,state])=><option key={value} value={value}>{state.label}</option>)}</select></Field>:<Field label="공개 상태"><select className={adminInput} value={visibility} onChange={e=>{setVisibility(e.target.value);setPage(0)}}><option value="">전체 상태</option><option value="public">공개</option><option value="private">비공개</option></select></Field>}
       </div>
       {loading?<p role="status" className="text-sm">상품을 불러오는 중입니다…</p>:error?<><p role="alert" className="mb-2 text-sm text-red-800">상품을 불러오지 못했습니다.</p><button className={adminAction} onClick={()=>{setLoading(true);setRevision(n=>n+1)}}>다시 불러오기</button></>:<>
-        <p className="mb-2 text-sm text-slate-700">검색 결과 {filtered.length.toLocaleString('ko-KR')}개</p>
-        {filtered.length===0?<p className="text-sm">조건에 맞는 상품이 없습니다.</p>:<ul className="divide-y divide-slate-200">
-          {filtered.slice(currentPage*15,(currentPage+1)*15).map(row=><li key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
-            <div className="min-w-0 text-sm [overflow-wrap:anywhere]"><strong>{row.name}</strong><p className="mt-1 text-slate-700">{row.id} · {row.published?'공개':'비공개'} · {money(row.price)} · {stockOf(row)>0?`재고 ${stockOf(row)}개`:'품절'}</p></div>
-            <button className={adminAction} aria-pressed={selected===row.id} onClick={()=>{setSelected(row.id);setAdding(false);setAddingOption(false)}}>편집<span className="sr-only">: {row.name}</span></button>
-          </li>)}
+        <div className="mb-2 flex min-h-11 flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-sm text-slate-700">전체 {rows.length.toLocaleString('ko-KR')}개 · 검색 결과 {filtered.length.toLocaleString('ko-KR')}개{filtered.length>0&&` · ${start+1}–${Math.min(start+pageSize,filtered.length)} 표시`}</p>
+          {(query||categoryId||stockState||visibility)&&<button className={adminAction} onClick={()=>{setQuery('');setCategoryId('');setStockState('');setVisibility('');setPage(0)}}>필터 초기화</button>}
+        </div>
+        {filtered.length===0?<p className="border-y border-slate-200 py-8 text-center text-sm text-slate-700">조건에 맞는 상품이 없습니다.</p>:<ul className="divide-y divide-slate-200 border-y border-slate-200">
+          {filtered.slice(start,start+pageSize).map(row=>{
+            const stock=stockOf(row)
+            const status=inventory?stockStates[stockStateOf(row)]:null
+            return <li key={row.id} className={`grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-2 py-2 sm:px-3 ${selected===row.id?'bg-mist':''}`}>
+              <div className="min-w-0 text-sm [overflow-wrap:anywhere]"><strong>{row.name}</strong><span className={`ml-1 inline-block rounded-sm px-1.5 py-0.5 align-middle text-xs ${status?.tone??'bg-slate-200 text-slate-800'}`}>{status?.label??(row.published?'공개':'비공개')}</span>
+                <p className="mt-1 text-slate-700">{categoryPath(row.category_id)} · {row.id}</p>
+                <p className="mt-1 text-slate-700">{inventory?`${row.product_options.length?'옵션 합계':'기본 재고'} ${stock.toLocaleString('ko-KR')}개`:<>판매가 {money(row.price)}{mode==='prices'&&row.regular_price!=null&&` · 정가 ${money(row.regular_price)}`}</>}</p>
+              </div>
+              <button className={selected===row.id?adminPrimary:adminAction} aria-pressed={selected===row.id} aria-controls="product-editor" onClick={()=>{setSelected(row.id);setAdding(false);setAddingOption(false);focusEditor()}}>{editLabel}<span className="sr-only">: {row.name}</span></button>
+            </li>
+          })}
         </ul>}
-        {filtered.length>15&&<div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+        {pageCount>1&&<nav aria-label={inventory?'재고 목록 페이지':'상품 목록 페이지'} className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
           <button className={adminAction} disabled={currentPage===0} onClick={()=>setPage(currentPage-1)}>이전</button>
-          <span>{currentPage+1} / {Math.ceil(filtered.length/15)} 페이지</span>
-          <button className={adminAction} disabled={(currentPage+1)*15>=filtered.length} onClick={()=>setPage(currentPage+1)}>다음</button>
-        </div>}
+          <span className="tabular-nums">{currentPage+1} / {pageCount} 페이지</span>
+          <button className={adminAction} disabled={currentPage>=pageCount-1} onClick={()=>setPage(currentPage+1)}>다음</button>
+        </nav>}
       </>}
     </section>
-    <section className={`${adminPanel} grid gap-4`}>
-      <h2 className="text-lg font-semibold [overflow-wrap:anywhere]">{adding?'새 상품 등록':product?.name??'상품 상세'}</h2>
+    <section id="product-editor" className={`${adminPanel} grid gap-4`}>
+      <h2 ref={editorTitle} tabIndex={-1} className="scroll-m-5 text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-4 [overflow-wrap:anywhere]">{adding?'새 상품 등록':product?.name??editLabel}</h2>
+      {(adding||product)&&<button className={`${adminAction} justify-self-start lg:hidden`} onClick={()=>listTitle.current?.focus()}>목록으로 돌아가기</button>}
+      {product&&<p className="text-sm text-slate-700 [overflow-wrap:anywhere]">{categoryPath(product.category_id)} · {product.id}</p>}
       {adding?<ProductForm key="new" categories={categories} mode="products" onSaved={saved}/>:product?<>
         {mode==='inventory'&&product.product_options.length>0?<p className="text-sm text-slate-700">옵션 합계: {stockOf(product)}개. 옵션 상품은 각 옵션의 재고를 수정하세요.</p>:<ProductForm key={product.id} product={product} categories={categories} mode={mode} onSaved={saved}/>}
         {(product.product_options.length>0||mode==='products')&&<div className="grid gap-3 border-t border-slate-200 pt-4">
@@ -183,16 +217,23 @@ function Products({mode,onCatalogChange}:{mode:ProductMode;onCatalogChange:()=>v
             {addingOption&&<><p className="text-sm text-slate-700">옵션을 추가하면 고객이 옵션을 선택해서 구매하게 됩니다.</p><OptionForm key={product.id} product={product} mode={mode} onSaved={saved}/></>}
           </>}
         </div>}
-      </>:<p className="text-sm text-slate-700">목록에서 편집할 상품을 선택하세요.</p>}
+      </>:<p className="text-sm text-slate-700">{inventory?'목록에서 재고를 수정할 상품을 선택하세요.':'목록에서 편집할 상품을 선택하세요.'}</p>}
     </section>
   </div>
 }
 
+const categoriesPerPage=8
+
 function Categories({onCatalogChange}:{onCatalogChange:()=>void}) {
   const [rows,setRows]=useState<AdminCategory[]>([])
   const [id,setId]=useState('')
+  const [query,setQuery]=useState('')
+  const [group,setGroup]=useState('')
+  const [visibility,setVisibility]=useState('')
+  const [page,setPage]=useState(0)
   const [loading,setLoading]=useState(true)
   const [failed,setFailed]=useState(false)
+  const editorTitle=useRef<HTMLHeadingElement>(null)
   async function load(){
     const {data,error}=await supabase.from('categories').select('*').order('position').order('id').returns<AdminCategory[]>()
     if(error)throw error
@@ -200,14 +241,59 @@ function Categories({onCatalogChange}:{onCatalogChange:()=>void}) {
   }
   useEffect(()=>{void load().catch(()=>setFailed(true)).finally(()=>setLoading(false))},[])
   const selected=rows.find(row=>row.id===id)
-  return <div className="grid items-start gap-5 lg:grid-cols-2">
-    <section className={adminPanel}><h2 className="mb-3 text-lg font-semibold">카테고리 목록</h2>
-      {loading?<p role="status" className="text-sm">분류를 불러오는 중입니다…</p>:failed?<p role="alert" className="text-sm text-red-800">카테고리를 불러오지 못했습니다. 새로고침해 주세요.</p>:<ul className="divide-y divide-slate-200">{rows.map(row=><li key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
-        <span className="min-w-0 [overflow-wrap:anywhere]">{categoryName(row,rows)} · {row.id}</span><button className={adminAction} aria-pressed={id===row.id} onClick={()=>setId(row.id)}>편집<span className="sr-only">: {row.name}</span></button>
-      </li>)}</ul>}
+  const roots=rows.filter(row=>!row.parent_id)
+  const names=new Map(rows.map(row=>[row.id,row.name]))
+  const term=query.trim().toLocaleLowerCase('ko')
+  const filtered=rows.filter(row=>{
+    const groupMatches=!group||(group==='roots'?!row.parent_id:row.id===group||row.parent_id===group)
+    const visibilityMatches=!visibility||row.published===(visibility==='public')
+    return groupMatches&&visibilityMatches&&`${row.parent_id?`${names.get(row.parent_id)??row.parent_id} / `:''}${row.name} ${row.id}`.toLocaleLowerCase('ko').includes(term)
+  })
+  const pageCount=Math.max(1,Math.ceil(filtered.length/categoriesPerPage))
+  const currentPage=Math.min(page,pageCount-1)
+  const start=currentPage*categoriesPerPage
+  const hasFilters=Boolean(query||group||visibility)
+  function openEditor(nextId:string){
+    setId(nextId)
+    requestAnimationFrame(()=>editorTitle.current?.focus())
+  }
+  return <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+    <section aria-labelledby="category-list-title" className={adminPanel}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div><h2 id="category-list-title" className="text-lg font-semibold">카테고리 목록</h2><p className="mt-1 text-sm text-slate-700">이름이나 코드로 검색하고 분류별로 모아보세요.</p></div>
+        {!loading&&!failed&&<button type="button" className={adminPrimary} onClick={()=>openEditor('')}>+ 새 카테고리</button>}
+      </div>
+      {loading?<p role="status" className="mt-4 text-sm">카테고리를 불러오는 중입니다…</p>:failed?<p role="alert" className="mt-4 text-sm text-red-800">카테고리를 불러오지 못했습니다. 새로고침해 주세요.</p>:<>
+        <div className="my-4 grid gap-3 border border-slate-200 bg-mist p-3 sm:grid-cols-2">
+          <div className="sm:col-span-2"><Field label="카테고리 검색"><input className={adminInput} type="search" placeholder="예: 다이아몬드, 클래식, 01000000" value={query} onChange={e=>{setQuery(e.target.value);setPage(0)}}/></Field></div>
+          <Field label="카테고리 그룹"><select className={adminInput} value={group} onChange={e=>{setGroup(e.target.value);setPage(0)}}><option value="">전체 그룹</option><option value="roots">최상위만</option>{roots.map(row=><option key={row.id} value={row.id}>{row.name} 및 하위</option>)}</select></Field>
+          <Field label="공개 상태"><select className={adminInput} value={visibility} onChange={e=>{setVisibility(e.target.value);setPage(0)}}><option value="">전체 상태</option><option value="public">공개</option><option value="private">비공개</option></select></Field>
+        </div>
+        <div className="mb-2 flex min-h-11 flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-sm text-slate-700">전체 {rows.length.toLocaleString('ko-KR')}개 · <strong className="text-navy">결과 {filtered.length.toLocaleString('ko-KR')}개</strong>{filtered.length>0&&` · ${start+1}–${Math.min(start+categoriesPerPage,filtered.length)} 표시`}</p>
+          {hasFilters&&<button type="button" className={adminAction} onClick={()=>{setQuery('');setGroup('');setVisibility('');setPage(0)}}>필터 초기화</button>}
+        </div>
+        {filtered.length===0?<p className="border-y border-slate-200 py-8 text-center text-sm text-slate-700">{hasFilters?'조건에 맞는 카테고리가 없습니다.':'등록된 카테고리가 없습니다.'}</p>:<ul className="divide-y divide-slate-200 border-y border-slate-200">
+          {filtered.slice(start,start+categoriesPerPage).map(row=><li key={row.id} className={`grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-2 py-2 sm:px-3 ${id===row.id?'bg-mist':''}`}>
+            <div className="min-w-0 text-sm [overflow-wrap:anywhere]">
+              <p className="font-semibold">{row.name} <span className={`inline-block rounded-sm px-1.5 py-0.5 align-middle text-xs ${row.published?'bg-emerald-100 text-emerald-900':'bg-slate-200 text-slate-800'}`}>{row.published?'공개':'비공개'}</span></p>
+              <p className="mt-1 text-slate-700">{row.parent_id?names.get(row.parent_id)??row.parent_id:'최상위'} · <span className="tabular-nums">{row.id}</span></p>
+            </div>
+            <button type="button" className={`${adminAction} ${id===row.id?'bg-navy text-white hover:text-navy':''}`} aria-pressed={id===row.id} aria-controls="category-editor" onClick={()=>openEditor(row.id)}>편집<span className="sr-only">: {row.name} ({row.id})</span></button>
+          </li>)}
+        </ul>}
+        {pageCount>1&&<nav aria-label="카테고리 페이지" className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+          <button type="button" className={adminAction} disabled={currentPage===0} onClick={()=>setPage(currentPage-1)}>이전</button>
+          <span className="tabular-nums">{currentPage+1} / {pageCount} 페이지</span>
+          <button type="button" className={adminAction} disabled={currentPage===pageCount-1} onClick={()=>setPage(currentPage+1)}>다음</button>
+        </nav>}
+      </>}
     </section>
-    <section className={adminPanel}><div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">{selected?'카테고리 수정':'카테고리 등록'}</h2>{selected&&<button className={adminAction} onClick={()=>setId('')}>새 카테고리</button>}</div>
-      {!loading&&!failed&&<SaveForm key={id} onSave={async form=>{
+    <section id="category-editor" aria-labelledby="category-editor-title" className={`${adminPanel} min-w-0 [overflow-wrap:anywhere]`}>
+      <div className="mb-4 border-b border-slate-200 pb-3"><h2 id="category-editor-title" ref={editorTitle} tabIndex={-1} className="scroll-m-5 text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-4">{selected?'카테고리 수정':'카테고리 등록'}</h2>
+        {selected&&<p className="mt-1 text-sm text-slate-700">{selected.name} · {selected.id}</p>}
+      </div>
+      {!loading&&!failed&&<SaveForm key={id} label={selected?'변경 저장':'카테고리 등록'} onSave={async form=>{
         const name=text(form,'name')
         if(!name)throw new Error('카테고리 이름을 입력해 주세요.')
         const fields={name,position:number(form,'position'),published:form.has('published')}
@@ -217,7 +303,7 @@ function Categories({onCatalogChange}:{onCatalogChange:()=>void}) {
         onCatalogChange()
         try{await load();setId(newId)}catch{throw new Error('변경은 저장했지만 목록을 갱신하지 못했습니다. 새로고침해 주세요.')}
       }}>
-        {!selected&&<><Field label="카테고리 코드 (숫자 8자리)"><input className={adminInput} name="id" inputMode="numeric" pattern="[0-9]{8}" required/></Field><Field label="상위 카테고리"><select className={adminInput} name="parent"><option value="">없음 (최상위)</option>{rows.filter(row=>!row.parent_id).map(row=><option value={row.id} key={row.id}>{row.name}</option>)}</select></Field></>}
+        {!selected&&<><Field label="카테고리 코드 (숫자 8자리)"><input className={adminInput} name="id" inputMode="numeric" pattern="[0-9]{8}" required/></Field><Field label="상위 카테고리"><select className={adminInput} name="parent" defaultValue={roots.some(row=>row.id===group)?group:''}><option value="">없음 (최상위)</option>{roots.map(row=><option value={row.id} key={row.id}>{row.name}</option>)}</select></Field></>}
         {selected?.parent_id&&<p className="text-sm text-slate-700">상위 카테고리: {rows.find(row=>row.id===selected.parent_id)?.name??selected.parent_id}</p>}
         <Field label="카테고리 이름"><input className={adminInput} name="name" required maxLength={80} defaultValue={selected?.name}/></Field>
         <Numeric label="진열 순서 (작은 번호가 먼저)" name="position" value={selected?.position??0}/>
