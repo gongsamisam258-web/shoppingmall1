@@ -1,0 +1,10 @@
+{
+  "description": "기획서에 맞춰 기능과 사용자 가치를 확인하고 구현하는 앱입니다.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
